@@ -1,85 +1,52 @@
-// INKBOUND ATLAS — keyboard and mouse input.
-// One job: turn raw browser events into held directions, one-shot key
-// presses and canvas clicks the game loop can consume.
+// Keyboard and mouse input: WASD/arrows held-direction movement, Shift to
+// sprint, E for chalk, P/R/M shortcuts, canvas clicks for pathfinding and
+// for the on-canvas menu buttons, plus the page's HTML control buttons.
 
-const KEY_TO_DIRECTION = {
-  ArrowUp: 'north', KeyW: 'north',
-  ArrowRight: 'east', KeyD: 'east',
-  ArrowDown: 'south', KeyS: 'south',
-  ArrowLeft: 'west', KeyA: 'west',
+import { screenToCell } from './render.js';
+
+const KEY_DIRS = {
+  KeyW: 'N', ArrowUp: 'N', KeyS: 'S', ArrowDown: 'S',
+  KeyA: 'W', ArrowLeft: 'W', KeyD: 'E', ArrowRight: 'E',
 };
 
-export function createInput(canvas) {
-  const heldDirections = [];
-  const pressedCodes = [];
-  const clicks = [];
-  let shiftHeld = false;
-  let anyGesture = false;
-
-  function pressDirection(name) {
-    const index = heldDirections.indexOf(name);
-    if (index >= 0) heldDirections.splice(index, 1);
-    heldDirections.push(name);
-  }
-
-  function releaseDirection(name) {
-    const index = heldDirections.indexOf(name);
-    if (index >= 0) heldDirections.splice(index, 1);
-  }
-
-  window.addEventListener('keydown', (event) => {
-    anyGesture = true;
-    if (event.code === 'ShiftLeft' || event.code === 'ShiftRight') shiftHeld = true;
-    const direction = KEY_TO_DIRECTION[event.code];
-    if (direction) {
-      pressDirection(direction);
-      event.preventDefault();
-    }
-    if (!event.repeat) pressedCodes.push(event.code);
-    if (event.code === 'Space') event.preventDefault();
+export function bindInput(game, canvas, sound, hooks) {
+  window.addEventListener('keydown', (ev) => {
+    sound.ensure();
+    if (KEY_DIRS[ev.code]) { game.held.add(KEY_DIRS[ev.code]); ev.preventDefault(); }
+    if (ev.code === 'ShiftLeft' || ev.code === 'ShiftRight') game.sprintHeld = true;
+    if (ev.code === 'KeyE' && game.screen === 'play') game.toggleChalk();
+    if (ev.code === 'KeyP') hooks.togglePause();
+    if (ev.code === 'KeyR' && game.maze) hooks.restart();
+    if (ev.code === 'KeyM') hooks.toggleMute();
+    if (ev.code === 'Escape' && game.screen === 'play') hooks.togglePause();
+  });
+  window.addEventListener('keyup', (ev) => {
+    if (KEY_DIRS[ev.code]) game.held.delete(KEY_DIRS[ev.code]);
+    if (ev.code === 'ShiftLeft' || ev.code === 'ShiftRight') game.sprintHeld = false;
   });
 
-  window.addEventListener('keyup', (event) => {
-    if (event.code === 'ShiftLeft' || event.code === 'ShiftRight') shiftHeld = false;
-    const direction = KEY_TO_DIRECTION[event.code];
-    if (direction) releaseDirection(direction);
-  });
-
-  window.addEventListener('blur', () => {
-    heldDirections.length = 0;
-    shiftHeld = false;
-  });
-
-  canvas.addEventListener('mousedown', (event) => {
-    anyGesture = true;
+  canvas.addEventListener('pointerdown', (ev) => {
+    sound.ensure();
     const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    clicks.push({
-      x: (event.clientX - rect.left) * scaleX,
-      y: (event.clientY - rect.top) * scaleY,
-    });
+    const sx = (ev.clientX - rect.left) * (1280 / rect.width);
+    const sy = (ev.clientY - rect.top) * (720 / rect.height);
+    for (const btn of game.uiButtons || []) {
+      if (btn.enabled && sx >= btn.x && sx <= btn.x + btn.w && sy >= btn.y && sy <= btn.y + btn.h) {
+        hooks.onButton(btn.id);
+        return;
+      }
+    }
+    if (game.screen === 'play') {
+      const cell = screenToCell(game, sx, sy);
+      if (cell) game.clickTo(cell.x, cell.y);
+    }
   });
 
-  return {
-    heldDirection() {
-      return heldDirections.length > 0 ? heldDirections[heldDirections.length - 1] : null;
-    },
-    sprintHeld() {
-      return shiftHeld;
-    },
-    consumePresses() {
-      const taken = pressedCodes.slice();
-      pressedCodes.length = 0;
-      return taken;
-    },
-    consumeClicks() {
-      const taken = clicks.slice();
-      clicks.length = 0;
-      return taken;
-    },
-    sawGesture() {
-      return anyGesture;
-    },
-  };
+  const bind = (id, fn) => { const el = document.getElementById(id); if (el) el.addEventListener('click', () => { sound.ensure(); fn(); }); };
+  bind('btn-pause', () => hooks.togglePause());
+  bind('btn-restart', () => { if (game.maze) hooks.restart(); });
+  bind('btn-mute', () => hooks.toggleMute());
+  bind('btn-menu', () => hooks.toMenu());
+  bind('btn-palette', () => { game.colourblind = !game.colourblind; hooks.refreshButtons(); });
+  bind('btn-motion', () => { game.reduceMotion = !game.reduceMotion; hooks.refreshButtons(); });
 }

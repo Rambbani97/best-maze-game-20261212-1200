@@ -1,136 +1,117 @@
-// INKBOUND ATLAS — synthesized sound.
-// One job: every sound is built from oscillators and noise at play
-// time. No audio files, no network, nothing to load.
+// Fully synthesised WebAudio: footsteps, pickups, gates, collapses, a
+// proximity pulse for shadows, a win fanfare and a quiet ambient pad loop.
+// No audio files, no network — every sound is built from oscillators.
 
-export function createSoundBank() {
-  let context = null;
-  let master = null;
-  let muted = false;
-  let lastStepAt = 0;
-  let lastPulseAt = 0;
-
-  function ensureContext() {
-    if (context) {
-      if (context.state === 'suspended') context.resume();
-      return true;
-    }
-    try {
-      const AudioCtor = window.AudioContext || window.webkitAudioContext;
-      if (!AudioCtor) return false;
-      context = new AudioCtor();
-      master = context.createGain();
-      master.gain.value = muted ? 0 : 0.5;
-      master.connect(context.destination);
-      return true;
-    } catch (error) {
-      return false;
-    }
+export class SoundBank {
+  constructor() {
+    this.ctx = null;
+    this.muted = false;
+    this.ambientNodes = null;
+    this.pulseGain = null;
   }
 
-  function tone(frequency, seconds, type, volume, slideTo) {
-    if (!ensureContext() || muted) return;
-    const now = context.currentTime;
-    const oscillator = context.createOscillator();
-    const gain = context.createGain();
-    oscillator.type = type;
-    oscillator.frequency.setValueAtTime(frequency, now);
-    if (slideTo) oscillator.frequency.exponentialRampToValueAtTime(slideTo, now + seconds);
-    gain.gain.setValueAtTime(volume, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + seconds);
-    oscillator.connect(gain);
-    gain.connect(master);
-    oscillator.start(now);
-    oscillator.stop(now + seconds + 0.02);
+  ensure() {
+    if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return true; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return false;
+    this.ctx = new AC();
+    this.master = this.ctx.createGain();
+    this.master.gain.value = 0.5;
+    this.master.connect(this.ctx.destination);
+    this.startAmbient();
+    this.startPulse();
+    return true;
   }
 
-  function noiseBurst(seconds, volume, filterFrequency) {
-    if (!ensureContext() || muted) return;
-    const now = context.currentTime;
-    const length = Math.max(1, Math.floor(context.sampleRate * seconds));
-    const buffer = context.createBuffer(1, length, context.sampleRate);
+  tone(freq, dur, type, vol, slideTo) {
+    if (!this.ctx || this.muted) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = type || 'sine';
+    osc.frequency.setValueAtTime(freq, t);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+    gain.gain.setValueAtTime(vol || 0.2, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    osc.connect(gain); gain.connect(this.master);
+    osc.start(t); osc.stop(t + dur + 0.02);
+  }
+
+  noise(dur, vol, filterFreq) {
+    if (!this.ctx || this.muted) return;
+    const t = this.ctx.currentTime;
+    const len = Math.floor(this.ctx.sampleRate * dur);
+    const buffer = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
     const data = buffer.getChannelData(0);
-    for (let i = 0; i < length; i++) {
-      data[i] = (Math.random() * 2 - 1) * (1 - i / length);
-    }
-    const source = context.createBufferSource();
-    source.buffer = buffer;
-    const filter = context.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.value = filterFrequency;
-    const gain = context.createGain();
-    gain.gain.setValueAtTime(volume, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + seconds);
-    source.connect(filter);
-    filter.connect(gain);
-    gain.connect(master);
-    source.start(now);
+    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = this.ctx.createBufferSource();
+    src.buffer = buffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass'; filter.frequency.value = filterFreq || 800;
+    const gain = this.ctx.createGain();
+    gain.gain.value = vol || 0.25;
+    src.connect(filter); filter.connect(gain); gain.connect(this.master);
+    src.start(t);
   }
 
-  return {
-    unlock() {
-      ensureContext();
-    },
-    setMuted(value) {
-      muted = value;
-      if (master) master.gain.value = muted ? 0 : 0.5;
-    },
-    isMuted() {
-      return muted;
-    },
-    playStep(sprinting) {
-      const now = performance.now();
-      if (now - lastStepAt < 110) return;
-      lastStepAt = now;
-      noiseBurst(0.05, sprinting ? 0.1 : 0.06, 900);
-    },
-    playKey() {
-      tone(880, 0.12, 'triangle', 0.25);
-      setTimeout(() => tone(1318, 0.16, 'triangle', 0.22), 70);
-    },
-    playStar() {
-      tone(1568, 0.1, 'sine', 0.2);
-      setTimeout(() => tone(2093, 0.14, 'sine', 0.16), 60);
-    },
-    playGateOpen() {
-      tone(196, 0.35, 'sawtooth', 0.12, 392);
-      noiseBurst(0.25, 0.08, 600);
-    },
-    playGateLocked() {
-      tone(140, 0.15, 'square', 0.12, 110);
-    },
-    playCollapse() {
-      noiseBurst(0.3, 0.22, 400);
-      tone(90, 0.25, 'sine', 0.18, 55);
-    },
-    playWell() {
-      tone(523, 0.12, 'sine', 0.16, 784);
-    },
-    playCompass() {
-      tone(1046, 0.14, 'triangle', 0.2);
-      setTimeout(() => tone(1568, 0.2, 'triangle', 0.18), 90);
-    },
-    playChalk() {
-      noiseBurst(0.07, 0.1, 2400);
-    },
-    playCaught() {
-      tone(330, 0.3, 'sawtooth', 0.2, 82);
-      noiseBurst(0.2, 0.14, 700);
-    },
-    playWraithPulse(closeness) {
-      const now = performance.now();
-      const gap = 700 - closeness * 450;
-      if (now - lastPulseAt < gap) return;
-      lastPulseAt = now;
-      tone(58, 0.14, 'sine', 0.1 + closeness * 0.16);
-    },
-    playClick() {
-      tone(660, 0.06, 'triangle', 0.14);
-    },
-    playWin() {
-      const notes = [523, 659, 784, 1046, 1318];
-      notes.forEach((frequency, index) => {
-        setTimeout(() => tone(frequency, 0.22, 'triangle', 0.2), index * 110);
-      });
-    },
-  };
+  step(sprinting) { this.noise(0.05, sprinting ? 0.10 : 0.06, 500); }
+  bump() { this.tone(90, 0.08, 'square', 0.08); }
+  key() { this.tone(880, 0.12, 'triangle', 0.22); setTimeout(() => this.tone(1318, 0.18, 'triangle', 0.2), 70); }
+  star() { [1046, 1318, 1568].forEach((f, i) => setTimeout(() => this.tone(f, 0.14, 'sine', 0.18), i * 55)); }
+  gate() { this.noise(0.28, 0.2, 1200); this.tone(220, 0.25, 'sawtooth', 0.06, 440); }
+  collapse() { this.noise(0.4, 0.3, 300); this.tone(70, 0.35, 'sine', 0.25, 40); }
+  chalk() { this.noise(0.09, 0.12, 2400); }
+  well() { this.tone(523, 0.3, 'sine', 0.15, 784); }
+  caught() { this.tone(196, 0.4, 'sawtooth', 0.22, 98); this.noise(0.3, 0.2, 600); }
+  unlock() { [659, 880, 1108].forEach((f, i) => setTimeout(() => this.tone(f, 0.2, 'triangle', 0.2), i * 80)); }
+  fanfare() { [523, 659, 784, 1046, 784, 1046].forEach((f, i) => setTimeout(() => this.tone(f, 0.3, 'triangle', 0.22), i * 130)); }
+
+  startPulse() {
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine'; osc.frequency.value = 55;
+    this.pulseGain = this.ctx.createGain();
+    this.pulseGain.gain.value = 0;
+    const lfo = this.ctx.createOscillator();
+    lfo.frequency.value = 1.6;
+    const lfoGain = this.ctx.createGain();
+    lfoGain.gain.value = 0.5;
+    const depth = this.ctx.createGain();
+    depth.gain.value = 0;
+    lfo.connect(lfoGain); lfoGain.connect(depth.gain);
+    osc.connect(this.pulseGain); this.pulseGain.connect(this.master);
+    osc.start(); lfo.start();
+    this.pulseDepth = depth;
+  }
+
+  setDanger(level) {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    this.pulseGain.gain.setTargetAtTime(this.muted ? 0 : level * 0.22, t, 0.1);
+  }
+
+  startAmbient() {
+    const chord = [110, 164.8, 220, 277.2];
+    const gain = this.ctx.createGain();
+    gain.gain.value = this.muted ? 0 : 0.045;
+    gain.connect(this.master);
+    const lfo = this.ctx.createOscillator();
+    lfo.frequency.value = 0.07;
+    const lfoGain = this.ctx.createGain();
+    lfoGain.gain.value = 0.018;
+    lfo.connect(lfoGain); lfoGain.connect(gain.gain);
+    lfo.start();
+    const nodes = chord.map((f) => {
+      const osc = this.ctx.createOscillator();
+      osc.type = 'triangle'; osc.frequency.value = f;
+      osc.connect(gain); osc.start();
+      return osc;
+    });
+    this.ambientNodes = { gain, nodes, lfo };
+  }
+
+  setMuted(muted) {
+    this.muted = muted;
+    if (this.ambientNodes) this.ambientNodes.gain.gain.value = muted ? 0 : 0.045;
+    if (muted && this.pulseGain) this.pulseGain.gain.value = 0;
+  }
 }

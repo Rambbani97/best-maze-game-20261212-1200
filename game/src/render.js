@@ -1,891 +1,651 @@
-// INKBOUND ATLAS — all drawing.
-// One job: paint the parchment chart, the cartographer, the wraith,
-// the HUD and every screen. Nothing here changes game state.
+// Canvas rendering: textured stone walls with gold trim, themed floors and
+// decoration, big readable sprites, a warm lantern light, the filling
+// minimap, a large HUD, and the title / pause / win overlays. Everything
+// decorative comes from a per-cell hash, so a fixed scene renders the same
+// bytes every time.
 
-import {
-  CANVAS_HEIGHT,
-  CANVAS_WIDTH,
-  CELL_PIXELS,
-  COLORS,
-  PANEL_WIDTH,
-  PANEL_X,
-  PANEL_Y,
-  VIEW_CELLS_X,
-  VIEW_CELLS_Y,
-  VIEW_HEIGHT,
-  VIEW_WIDTH,
-  VIEW_X,
-  VIEW_Y,
-} from './config.js';
-import { cellAt, cellKey } from './mazegen.js';
-import { keysHeld, starsHeld } from './world.js';
-import { compassAngle, drawCompass, drawMinimap } from './minimap.js';
-import { cellHash } from './random.js';
+import { hash2 } from './rng.js';
+import { DIR, cellKey } from './path.js';
+import { LEVELS, COLOURBLIND } from './levels.js';
 
-export const TITLE_START_BUTTON = { x: 249, y: 492, width: 400, height: 56 };
-export const TITLE_LEVELS_BUTTON = { x: 249, y: 556, width: 400, height: 44 };
-export const WIN_NEXT_BUTTON = { x: 440, y: 520, width: 400, height: 60 };
-export const WIN_LEVELS_BUTTON = { x: 440, y: 592, width: 400, height: 48 };
+export const TILE = 44;
+export const VIEW = { x: 16, y: 74, w: 860, h: 630 };
+export const PANEL = { x: 892, y: 74, w: 372, h: 630 };
 
-export function levelCardRect(index) {
-  return { x: 190 + index * 184, y: 300, width: 168, height: 210 };
+function themeOf(game) {
+  const t = { ...game.config.theme };
+  if (game.colourblind) Object.assign(t, COLOURBLIND);
+  return t;
 }
 
-export function computeCamera(game) {
-  const cols = game.world.grid.cols;
-  const rows = game.world.grid.rows;
-  let camX = game.player.posX + 0.5 - VIEW_CELLS_X / 2;
-  let camY = game.player.posY + 0.5 - VIEW_CELLS_Y / 2;
-  camX = Math.max(0, Math.min(Math.max(0, cols - VIEW_CELLS_X), camX));
-  camY = Math.max(0, Math.min(Math.max(0, rows - VIEW_CELLS_Y), camY));
-  if (cols <= VIEW_CELLS_X) camX = (cols - VIEW_CELLS_X) / 2;
-  if (rows <= VIEW_CELLS_Y) camY = (rows - VIEW_CELLS_Y) / 2;
+function moverPos(m) {
+  return { x: m.cx + (m.tx - m.cx) * m.prog, y: m.cy + (m.ty - m.cy) * m.prog };
+}
+
+export function cameraFor(game) {
+  const p = moverPos(game.player);
+  const vw = VIEW.w / TILE, vh = VIEW.h / TILE;
+  let camX = p.x + 0.5 - vw / 2, camY = p.y + 0.5 - vh / 2;
+  camX = Math.max(0, Math.min(Math.max(0, game.maze.w - vw), camX));
+  camY = Math.max(0, Math.min(Math.max(0, game.maze.h - vh), camY));
+  if (game.maze.w < vw) camX = (game.maze.w - vw) / 2;
+  if (game.maze.h < vh) camY = (game.maze.h - vh) / 2;
   return { x: camX, y: camY };
 }
 
-export function canvasPointToCell(game, point) {
-  const camera = computeCamera(game);
-  const cellX = Math.floor(camera.x + (point.x - VIEW_X) / CELL_PIXELS);
-  const cellY = Math.floor(camera.y + (point.y - VIEW_Y) / CELL_PIXELS);
-  return { x: cellX, y: cellY };
+function toScreen(cam, cx, cy) {
+  return { x: VIEW.x + (cx - cam.x) * TILE, y: VIEW.y + (cy - cam.y) * TILE };
 }
 
-function cellToPixel(camera, cellX, cellY) {
-  return {
-    x: VIEW_X + (cellX - camera.x) * CELL_PIXELS,
-    y: VIEW_Y + (cellY - camera.y) * CELL_PIXELS,
-  };
+export function screenToCell(game, sx, sy) {
+  const cam = cameraFor(game);
+  const cx = Math.floor(cam.x + (sx - VIEW.x) / TILE);
+  const cy = Math.floor(cam.y + (sy - VIEW.y) / TILE);
+  if (cx < 0 || cy < 0 || cx >= game.maze.w || cy >= game.maze.h) return null;
+  return { x: cx, y: cy };
 }
 
-export function formatTime(seconds) {
-  const whole = Math.max(0, seconds);
-  const minutes = Math.floor(whole / 60);
-  const secs = Math.floor(whole % 60);
-  const tenths = Math.floor((whole * 10) % 10);
-  const pad = (value) => String(value).padStart(2, '0');
-  return pad(minutes) + ':' + pad(secs) + '.' + tenths;
-}
-
-function drawParchment(ctx) {
-  ctx.fillStyle = COLORS.parchment;
-  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-  // Deterministic paper speckle so every frame paints the same sheet.
-  ctx.fillStyle = 'rgba(122, 84, 40, 0.10)';
-  for (let i = 0; i < 260; i++) {
-    const x = cellHash(i, 7, 31) * CANVAS_WIDTH;
-    const y = cellHash(i, 13, 47) * CANVAS_HEIGHT;
-    ctx.fillRect(x, y, 3, 2);
-  }
-  ctx.strokeStyle = COLORS.wall;
-  ctx.lineWidth = 4;
-  ctx.strokeRect(6, 6, CANVAS_WIDTH - 12, CANVAS_HEIGHT - 12);
-}
-
-function drawFloorCell(ctx, camera, cell) {
-  const point = cellToPixel(camera, cell.x, cell.y);
-  ctx.fillStyle = (cell.x + cell.y) % 2 === 0 ? COLORS.floorA : COLORS.floorB;
-  ctx.fillRect(point.x, point.y, CELL_PIXELS, CELL_PIXELS);
-  ctx.fillStyle = 'rgba(90, 61, 36, 0.16)';
-  for (let i = 0; i < 3; i++) {
-    const sx = point.x + 6 + cellHash(cell.x, cell.y, i + 1) * (CELL_PIXELS - 12);
-    const sy = point.y + 6 + cellHash(cell.x, cell.y, i + 11) * (CELL_PIXELS - 12);
-    ctx.beginPath();
-    ctx.arc(sx, sy, 1.6, 0, Math.PI * 2);
-    ctx.fill();
-  }
-}
-
-function drawCrackedTile(ctx, camera, tile) {
-  const point = cellToPixel(camera, tile.x, tile.y);
-  const cx = point.x + CELL_PIXELS / 2;
-  const cy = point.y + CELL_PIXELS / 2;
-  if (tile.collapsed) {
-    ctx.fillStyle = '#1c0f06';
-    ctx.beginPath();
-    ctx.ellipse(cx, cy, 21, 17, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#4a3421';
-    ctx.beginPath();
-    ctx.arc(cx - 10, cy + 8, 4, 0, Math.PI * 2);
-    ctx.arc(cx + 12, cy + 6, 3, 0, Math.PI * 2);
-    ctx.arc(cx + 2, cy - 10, 3.4, 0, Math.PI * 2);
-    ctx.fill();
-    return;
-  }
-  ctx.strokeStyle = tile.held ? 'rgba(58,36,21,0.45)' : '#2c1a0d';
-  ctx.lineWidth = 2.4;
+function roundRect(ctx, x, y, w, h, r) {
   ctx.beginPath();
-  ctx.moveTo(cx - 18, cy - 4);
-  ctx.lineTo(cx - 6, cy + 2);
-  ctx.lineTo(cx + 4, cy - 8);
-  ctx.lineTo(cx + 16, cy + 3);
-  ctx.moveTo(cx - 6, cy + 2);
-  ctx.lineTo(cx - 2, cy + 14);
-  ctx.moveTo(cx + 4, cy - 8);
-  ctx.lineTo(cx + 10, cy - 16);
-  ctx.stroke();
-  ctx.fillStyle = 'rgba(58,36,21,0.10)';
-  ctx.fillRect(point.x + 3, point.y + 3, CELL_PIXELS - 6, CELL_PIXELS - 6);
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
 }
 
-function drawInkWell(ctx, camera, well, clock) {
-  const point = cellToPixel(camera, well.x, well.y);
-  const cx = point.x + CELL_PIXELS / 2;
-  const cy = point.y + CELL_PIXELS / 2;
-  const bob = Math.sin(clock * 2.2 + well.x) * 1.5;
-  ctx.fillStyle = '#5a3d24';
-  ctx.beginPath();
-  ctx.ellipse(cx, cy + 8, 15, 6, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#123a4d';
-  ctx.beginPath();
-  ctx.ellipse(cx, cy + 2 + bob * 0.3, 12, 9, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#7ec8e3';
-  ctx.beginPath();
-  ctx.ellipse(cx - 4, cy - 1 + bob * 0.3, 4.5, 2.6, -0.4, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#123a4d';
-  ctx.beginPath();
-  ctx.arc(cx + 8, cy - 9 + bob, 3, 0, Math.PI * 2);
-  ctx.fill();
-}
-
-function drawKey(ctx, camera, key, clock) {
-  const point = cellToPixel(camera, key.x, key.y);
-  const cx = point.x + CELL_PIXELS / 2;
-  const cy = point.y + CELL_PIXELS / 2 + Math.sin(clock * 3 + key.x * 2) * 2.5;
+function drawStarShape(ctx, x, y, r, colour) {
   ctx.save();
-  ctx.translate(cx, cy);
-  ctx.rotate(-0.5);
-  ctx.strokeStyle = COLORS.gold;
-  ctx.lineWidth = 5;
+  ctx.translate(x, y);
   ctx.beginPath();
-  ctx.arc(-8, 0, 8, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(0, 0);
-  ctx.lineTo(16, 0);
-  ctx.moveTo(11, 0);
-  ctx.lineTo(11, 7);
-  ctx.moveTo(16, 0);
-  ctx.lineTo(16, 9);
-  ctx.stroke();
-  ctx.restore();
-  ctx.fillStyle = 'rgba(245, 184, 30, 0.22)';
-  ctx.beginPath();
-  ctx.arc(cx, cy, 19, 0, Math.PI * 2);
-  ctx.fill();
-}
-
-function drawCompassStar(ctx, camera, star, clock) {
-  const point = cellToPixel(camera, star.x, star.y);
-  const cx = point.x + CELL_PIXELS / 2;
-  const cy = point.y + CELL_PIXELS / 2;
-  const pulse = 1 + Math.sin(clock * 3.4 + star.y * 3) * 0.12;
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.scale(pulse, pulse);
-  ctx.fillStyle = COLORS.tealBright;
-  ctx.beginPath();
-  for (let i = 0; i < 8; i++) {
-    const angle = (i / 8) * Math.PI * 2;
-    const radius = i % 2 === 0 ? 14 : 6;
-    const px = Math.cos(angle) * radius;
-    const py = Math.sin(angle) * radius;
-    if (i === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
+  for (let i = 0; i < 10; i++) {
+    const rad = i % 2 === 0 ? r : r * 0.45;
+    const a = (i / 10) * Math.PI * 2 - Math.PI / 2;
+    if (i === 0) ctx.moveTo(Math.cos(a) * rad, Math.sin(a) * rad); else ctx.lineTo(Math.cos(a) * rad, Math.sin(a) * rad);
   }
   ctx.closePath();
+  ctx.fillStyle = colour;
   ctx.fill();
-  ctx.fillStyle = '#e8fff9';
-  ctx.beginPath();
-  ctx.arc(0, 0, 3.4, 0, Math.PI * 2);
-  ctx.fill();
+  ctx.strokeStyle = 'rgba(90,60,0,0.7)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
   ctx.restore();
 }
 
-function drawCompassStone(ctx, camera, stone, clock) {
-  const point = cellToPixel(camera, stone.x, stone.y);
-  const cx = point.x + CELL_PIXELS / 2;
-  const cy = point.y + CELL_PIXELS / 2;
-  ctx.fillStyle = '#8d9aa5';
-  ctx.beginPath();
-  ctx.ellipse(cx, cy + 4, 15, 11, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#aebac2';
-  ctx.beginPath();
-  ctx.ellipse(cx - 3, cy, 11, 8, 0, 0, Math.PI * 2);
-  ctx.fill();
-  const angle = clock * 2.4;
-  ctx.strokeStyle = COLORS.danger;
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.moveTo(cx, cy);
-  ctx.lineTo(cx + Math.cos(angle) * 9, cy + Math.sin(angle) * 9);
-  ctx.stroke();
-  ctx.fillStyle = COLORS.gold;
-  ctx.beginPath();
-  ctx.arc(cx, cy, 3, 0, Math.PI * 2);
-  ctx.fill();
+function drawKeyIcon(ctx, x, y, s, colour) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.strokeStyle = colour;
+  ctx.lineWidth = 3.4 * s;
+  ctx.beginPath(); ctx.arc(-5 * s, 0, 5.4 * s, 0, Math.PI * 2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(11 * s, 0); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(7 * s, 0); ctx.lineTo(7 * s, 5 * s); ctx.moveTo(11 * s, 0); ctx.lineTo(11 * s, 6 * s); ctx.stroke();
+  ctx.restore();
 }
 
-function drawExitGate(ctx, camera, game) {
-  const exit = game.world.exit;
-  const point = cellToPixel(camera, exit.x, exit.y);
-  const cx = point.x + CELL_PIXELS / 2;
-  const cy = point.y + CELL_PIXELS / 2;
-  const pulse = 0.5 + 0.5 * Math.sin(game.clock * 3.2);
-  const unlocked = game.world.exitUnlocked;
-
-  // A beam of light so the way out reads from across the chart.
-  const beam = ctx.createLinearGradient(cx, point.y - 130, cx, point.y + CELL_PIXELS);
-  beam.addColorStop(0, 'rgba(255, 217, 77, 0)');
-  beam.addColorStop(1, 'rgba(255, 217, 77,' + (0.35 + pulse * 0.3) + ')');
-  ctx.fillStyle = beam;
-  ctx.beginPath();
-  ctx.moveTo(cx - 9, point.y - 130);
-  ctx.lineTo(cx + 9, point.y - 130);
-  ctx.lineTo(cx + 24, point.y + CELL_PIXELS);
-  ctx.lineTo(cx - 24, point.y + CELL_PIXELS);
-  ctx.closePath();
-  ctx.fill();
-
-  ctx.fillStyle = 'rgba(255, 217, 77,' + (0.25 + pulse * 0.25) + ')';
-  ctx.beginPath();
-  ctx.arc(cx, cy, 24 + pulse * 5, 0, Math.PI * 2);
-  ctx.fill();
-
-  // The gate arch.
-  ctx.fillStyle = unlocked ? COLORS.exitGreen : '#8a6d1f';
-  ctx.fillRect(point.x + 5, point.y + 10, 7, CELL_PIXELS - 12);
-  ctx.fillRect(point.x + CELL_PIXELS - 12, point.y + 10, 7, CELL_PIXELS - 12);
-  ctx.beginPath();
-  ctx.arc(cx, point.y + 14, 19, Math.PI, 0);
-  ctx.lineWidth = 7;
-  ctx.strokeStyle = unlocked ? COLORS.exitGreen : '#8a6d1f';
-  ctx.stroke();
-
-  if (unlocked) {
-    ctx.fillStyle = 'rgba(47, 174, 78, 0.30)';
-    ctx.fillRect(point.x + 12, point.y + 12, CELL_PIXELS - 24, CELL_PIXELS - 14);
-    ctx.fillStyle = COLORS.goldBright;
-    ctx.font = 'bold 15px Georgia, serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('EXIT', cx, point.y + CELL_PIXELS - 6);
-  } else {
-    ctx.strokeStyle = '#3a2c10';
-    ctx.lineWidth = 3.4;
-    for (let i = 0; i < 3; i++) {
-      const bx = point.x + 17 + i * 8;
+function drawFloorAndDecor(ctx, game, cam, theme) {
+  const maze = game.maze;
+  const x0 = Math.max(0, Math.floor(cam.x)), y0 = Math.max(0, Math.floor(cam.y));
+  const x1 = Math.min(maze.w - 1, Math.ceil(cam.x + VIEW.w / TILE)), y1 = Math.min(maze.h - 1, Math.ceil(cam.y + VIEW.h / TILE));
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const s = toScreen(cam, x, y);
+    const h = hash2(x, y, maze.config.seed);
+    ctx.fillStyle = (x + y) % 2 === 0 ? theme.floorA : theme.floorB;
+    ctx.fillRect(s.x, s.y, TILE, TILE);
+    // Carpet runner patches and floor runes keep corridors from looking bare.
+    if (h < 0.16) {
+      ctx.fillStyle = theme.rug;
+      ctx.globalAlpha = 0.55;
+      ctx.fillRect(s.x + 5, s.y + 5, TILE - 10, TILE - 10);
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = theme.trim; ctx.lineWidth = 1.4;
+      ctx.strokeRect(s.x + 8.5, s.y + 8.5, TILE - 17, TILE - 17);
+    } else if (h > 0.86) {
+      ctx.strokeStyle = 'rgba(255,240,200,0.35)';
+      ctx.lineWidth = 1.6;
       ctx.beginPath();
-      ctx.moveTo(bx, point.y + 12);
-      ctx.lineTo(bx, point.y + CELL_PIXELS - 4);
+      ctx.arc(s.x + TILE / 2, s.y + TILE / 2, 9, 0, Math.PI * 2);
+      ctx.moveTo(s.x + TILE / 2 - 6, s.y + TILE / 2); ctx.lineTo(s.x + TILE / 2 + 6, s.y + TILE / 2);
       ctx.stroke();
     }
-    ctx.fillStyle = COLORS.gold;
-    ctx.fillRect(cx - 7, cy - 3, 14, 12);
-    ctx.strokeStyle = COLORS.gold;
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.arc(cx, cy - 3, 6, Math.PI, 0);
-    ctx.stroke();
-    ctx.fillStyle = '#3a2c10';
-    ctx.beginPath();
-    ctx.arc(cx, cy + 3, 2.6, 0, Math.PI * 2);
-    ctx.fill();
-  }
-}
-
-function drawWalls(ctx, camera, game) {
-  const grid = game.world.grid;
-  ctx.lineCap = 'square';
-  for (let y = 0; y < grid.rows; y++) {
-    for (let x = 0; x < grid.cols; x++) {
-      const cell = cellAt(grid, x, y);
-      const point = cellToPixel(camera, x, y);
-      if (point.x + CELL_PIXELS < VIEW_X || point.x > VIEW_X + VIEW_WIDTH) continue;
-      if (point.y + CELL_PIXELS < VIEW_Y || point.y > VIEW_Y + VIEW_HEIGHT) continue;
-      ctx.strokeStyle = COLORS.wall;
-      ctx.lineWidth = 8;
-      ctx.beginPath();
-      if (cell.north) { ctx.moveTo(point.x, point.y); ctx.lineTo(point.x + CELL_PIXELS, point.y); }
-      if (cell.south) { ctx.moveTo(point.x, point.y + CELL_PIXELS); ctx.lineTo(point.x + CELL_PIXELS, point.y + CELL_PIXELS); }
-      if (cell.west) { ctx.moveTo(point.x, point.y); ctx.lineTo(point.x, point.y + CELL_PIXELS); }
-      if (cell.east) { ctx.moveTo(point.x + CELL_PIXELS, point.y); ctx.lineTo(point.x + CELL_PIXELS, point.y + CELL_PIXELS); }
-      ctx.stroke();
-      ctx.strokeStyle = COLORS.wallTop;
-      ctx.lineWidth = 2.4;
-      ctx.beginPath();
-      if (cell.north) { ctx.moveTo(point.x, point.y - 2); ctx.lineTo(point.x + CELL_PIXELS, point.y - 2); }
-      if (cell.west) { ctx.moveTo(point.x - 2, point.y); ctx.lineTo(point.x - 2, point.y + CELL_PIXELS); }
-      ctx.stroke();
+    if (theme.decor === 'vines' && h > 0.7 && h < 0.8) {
+      ctx.strokeStyle = 'rgba(90,200,120,0.6)'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(s.x + 6, s.y + TILE - 4);
+      ctx.quadraticCurveTo(s.x + TILE / 2, s.y + TILE / 3, s.x + TILE - 8, s.y + 8); ctx.stroke();
     }
-  }
-  // Ink posts where walls meet.
-  ctx.fillStyle = COLORS.ink;
-  for (let y = 0; y <= grid.rows; y++) {
-    for (let x = 0; x <= grid.cols; x++) {
-      const point = cellToPixel(camera, x, y);
-      if (point.x < VIEW_X - 4 || point.x > VIEW_X + VIEW_WIDTH + 4) continue;
-      if (point.y < VIEW_Y - 4 || point.y > VIEW_Y + VIEW_HEIGHT + 4) continue;
+    if (theme.decor === 'water' && h > 0.74 && h < 0.84) {
+      ctx.strokeStyle = 'rgba(120,220,255,0.55)'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(s.x + 5, s.y + TILE / 2);
+      ctx.quadraticCurveTo(s.x + TILE / 2, s.y + TILE / 2 - 7, s.x + TILE - 5, s.y + TILE / 2); ctx.stroke();
+    }
+    if (theme.decor === 'crystals' && h > 0.76 && h < 0.84) {
+      ctx.fillStyle = 'rgba(190,140,255,0.75)';
       ctx.beginPath();
-      ctx.arc(point.x, point.y, 3.2, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.moveTo(s.x + TILE / 2, s.y + 8); ctx.lineTo(s.x + TILE / 2 + 6, s.y + 24); ctx.lineTo(s.x + TILE / 2 - 6, s.y + 24);
+      ctx.closePath(); ctx.fill();
+    }
+    if (game.chalk.has(cellKey(x, y))) {
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.moveTo(s.x + 10, s.y + 10); ctx.lineTo(s.x + TILE - 10, s.y + TILE - 10);
+      ctx.moveTo(s.x + TILE - 10, s.y + 10); ctx.lineTo(s.x + 10, s.y + TILE - 10);
+      ctx.stroke();
     }
   }
 }
 
-function drawOneWayArrows(ctx, camera, game) {
-  ctx.fillStyle = COLORS.teal;
-  for (const gate of game.world.gates) {
-    const parts = gate.split('>');
-    const from = parts[0].split(',');
-    const to = parts[1].split(',');
-    const fx = Number(from[0]);
-    const fy = Number(from[1]);
-    const tx = Number(to[0]);
-    const ty = Number(to[1]);
-    // The stored direction is the blocked one; the arrow shows the flow.
-    const midX = (fx + tx) / 2;
-    const midY = (fy + ty) / 2;
-    const point = cellToPixel(camera, midX, midY);
-    const cx = point.x + CELL_PIXELS / 2;
-    const cy = point.y + CELL_PIXELS / 2;
-    const angle = Math.atan2(fy - ty, fx - tx);
+function drawWalls(ctx, game, cam, theme) {
+  const maze = game.maze;
+  const x0 = Math.max(0, Math.floor(cam.x) - 1), y0 = Math.max(0, Math.floor(cam.y) - 1);
+  const x1 = Math.min(maze.w - 1, Math.ceil(cam.x + VIEW.w / TILE) + 1), y1 = Math.min(maze.h - 1, Math.ceil(cam.y + VIEW.h / TILE) + 1);
+  const thick = 11;
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const s = toScreen(cam, x, y);
+    const bits = maze.walls[y * maze.w + x];
+    const segs = [];
+    if (bits & DIR.N.bit) segs.push({ x: s.x, y: s.y - thick / 2, w: TILE, h: thick, horiz: true });
+    if (bits & DIR.W.bit) segs.push({ x: s.x - thick / 2, y: s.y, w: thick, h: TILE, horiz: false });
+    if (x === maze.w - 1 && (bits & DIR.E.bit)) segs.push({ x: s.x + TILE - thick / 2, y: s.y, w: thick, h: TILE, horiz: false });
+    if (y === maze.h - 1 && (bits & DIR.S.bit)) segs.push({ x: s.x, y: s.y + TILE - thick / 2, w: TILE, h: thick, horiz: true });
+    for (const seg of segs) {
+      ctx.fillStyle = 'rgba(0,0,0,0.38)';
+      ctx.fillRect(seg.x + 2.5, seg.y + 3, seg.w, seg.h);
+      ctx.fillStyle = theme.wall;
+      ctx.fillRect(seg.x, seg.y, seg.w, seg.h);
+      ctx.fillStyle = theme.wallTop;
+      if (seg.horiz) ctx.fillRect(seg.x, seg.y, seg.w, 4); else ctx.fillRect(seg.x, seg.y, 4, seg.h);
+      ctx.fillStyle = theme.trim;
+      if (seg.horiz) ctx.fillRect(seg.x, seg.y + seg.h - 2.4, seg.w, 2.4); else ctx.fillRect(seg.x + seg.w - 2.4, seg.y, 2.4, seg.h);
+      ctx.strokeStyle = 'rgba(0,0,0,0.28)'; ctx.lineWidth = 1;
+      ctx.strokeRect(seg.x + 0.5, seg.y + 0.5, seg.w - 1, seg.h - 1);
+      // Wall torches on a hashed subset of segments.
+      const h = hash2(x * 3 + (seg.horiz ? 1 : 2), y * 3, maze.config.seed ^ 0x9e37);
+      if (h > 0.82) {
+        const fx = seg.x + seg.w / 2, fy = seg.y + seg.h / 2;
+        const flicker = game.reduceMotion ? 0 : Math.sin(game.time * 9 + x * 2.1 + y) * 1.6;
+        ctx.fillStyle = '#ff9d3c';
+        ctx.beginPath(); ctx.ellipse(fx, fy - 2, 4.4, 7 + flicker, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#ffe9a8';
+        ctx.beginPath(); ctx.ellipse(fx, fy, 2.2, 3.6 + flicker * 0.5, 0, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+  }
+}
+
+function drawFeatures(ctx, game, cam, theme) {
+  const maze = game.maze;
+  const t = game.time;
+  // One-way gates: bold arrows on the floor edge.
+  for (const gate of maze.oneways) {
+    const [cellPart, dirName] = gate.split('>');
+    const [gx, gy] = cellPart.split(',').map(Number);
+    const s = toScreen(cam, gx, gy);
+    if (s.x < VIEW.x - TILE || s.y < VIEW.y - TILE || s.x > VIEW.x + VIEW.w || s.y > VIEW.y + VIEW.h) continue;
+    const d = DIR[dirName];
+    const cx = s.x + TILE / 2 + d.dx * 12, cy = s.y + TILE / 2 + d.dy * 12;
     ctx.save();
     ctx.translate(cx, cy);
-    ctx.rotate(angle);
+    ctx.rotate(Math.atan2(d.dy, d.dx));
+    ctx.fillStyle = theme.accent;
     ctx.beginPath();
-    ctx.moveTo(11, 0);
-    ctx.lineTo(-7, -7);
-    ctx.lineTo(-3, 0);
-    ctx.lineTo(-7, 7);
-    ctx.closePath();
-    ctx.fill();
+    ctx.moveTo(13, 0); ctx.lineTo(-4, -9); ctx.lineTo(-4, -3.4); ctx.lineTo(-13, -3.4); ctx.lineTo(-13, 3.4); ctx.lineTo(-4, 3.4); ctx.lineTo(-4, 9);
+    ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,0.5)'; ctx.lineWidth = 1.6; ctx.stroke();
     ctx.restore();
   }
-}
-
-function drawChalkMarks(ctx, camera, game) {
-  ctx.strokeStyle = 'rgba(255,255,255,0.92)';
-  ctx.lineWidth = 3.4;
-  ctx.lineCap = 'round';
-  for (const key of game.chalkMarks) {
-    const parts = key.split(',');
-    const point = cellToPixel(camera, Number(parts[0]), Number(parts[1]));
-    const cx = point.x + CELL_PIXELS / 2;
-    const cy = point.y + CELL_PIXELS / 2;
-    ctx.beginPath();
-    ctx.moveTo(cx - 9, cy - 9);
-    ctx.lineTo(cx + 9, cy + 9);
-    ctx.moveTo(cx + 9, cy - 9);
-    ctx.lineTo(cx - 9, cy + 9);
-    ctx.stroke();
-  }
-}
-
-function drawPathDots(ctx, camera, game) {
-  ctx.fillStyle = 'rgba(15, 122, 109, 0.55)';
-  for (const step of game.player.pathQueue) {
-    const point = cellToPixel(camera, step.x, step.y);
-    ctx.beginPath();
-    ctx.arc(point.x + CELL_PIXELS / 2, point.y + CELL_PIXELS / 2, 4.5, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  if (game.clickMarker && game.clickMarker.timer > 0) {
-    const point = cellToPixel(camera, game.clickMarker.x, game.clickMarker.y);
-    const cx = point.x + CELL_PIXELS / 2;
-    const cy = point.y + CELL_PIXELS / 2;
-    const ring = 8 + (1 - game.clickMarker.timer) * 14;
-    ctx.strokeStyle = COLORS.teal;
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.arc(cx, cy, ring, 0, Math.PI * 2);
-    ctx.stroke();
-  }
-}
-
-function drawCartographer(ctx, camera, game) {
-  const player = game.player;
-  const point = cellToPixel(camera, player.posX, player.posY);
-  const cx = point.x + CELL_PIXELS / 2;
-  const bob = player.moving ? Math.abs(Math.sin(player.walkPhase)) * 3 : 0;
-  const cy = point.y + CELL_PIXELS / 2 - bob;
-
-  ctx.fillStyle = 'rgba(58, 36, 21, 0.25)';
-  ctx.beginPath();
-  ctx.ellipse(cx, point.y + CELL_PIXELS - 7, 13, 4.5, 0, 0, Math.PI * 2);
-  ctx.fill();
-
-  if (player.sprinting) {
-    ctx.strokeStyle = 'rgba(15, 122, 109, 0.6)';
-    ctx.lineWidth = 2.6;
-    const backX = player.facing === 'east' ? -1 : player.facing === 'west' ? 1 : 0;
-    const backY = player.facing === 'south' ? -1 : player.facing === 'north' ? 1 : 0;
-    for (let i = -1; i <= 1; i++) {
+  // Cracked and collapsed tiles.
+  for (const key of maze.cracked) {
+    const [x, y] = key.split(',').map(Number);
+    const s = toScreen(cam, x, y);
+    if (maze.collapsed.has(key)) {
+      ctx.fillStyle = '#05050f';
+      ctx.fillRect(s.x + 3, s.y + 3, TILE - 6, TILE - 6);
+      ctx.strokeStyle = '#8a7a5a'; ctx.lineWidth = 2;
+      ctx.strokeRect(s.x + 3.5, s.y + 3.5, TILE - 7, TILE - 7);
+    } else {
+      ctx.strokeStyle = '#1c1408'; ctx.lineWidth = 2.2;
       ctx.beginPath();
-      ctx.moveTo(cx + backX * 14 + i * 5, cy + backY * 14 + i * 4);
-      ctx.lineTo(cx + backX * 26 + i * 5, cy + backY * 26 + i * 4);
+      ctx.moveTo(s.x + 8, s.y + 12); ctx.lineTo(s.x + 20, s.y + 20); ctx.lineTo(s.x + 14, s.y + 32);
+      ctx.moveTo(s.x + 20, s.y + 20); ctx.lineTo(s.x + 32, s.y + 16); ctx.lineTo(s.x + 34, s.y + 30);
       ctx.stroke();
+      ctx.fillStyle = 'rgba(255,220,150,0.16)';
+      ctx.fillRect(s.x + 3, s.y + 3, TILE - 6, TILE - 6);
     }
   }
-
-  // Teal cloak, parchment face, a brass compass in hand.
-  ctx.fillStyle = COLORS.teal;
-  ctx.beginPath();
-  ctx.moveTo(cx, cy - 12);
-  ctx.lineTo(cx + 13, cy + 14);
-  ctx.lineTo(cx - 13, cy + 14);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = COLORS.tealDark;
-  ctx.beginPath();
-  ctx.moveTo(cx, cy - 12);
-  ctx.lineTo(cx + 13, cy + 14);
-  ctx.lineTo(cx + 4, cy + 14);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = '#f2c99a';
-  ctx.beginPath();
-  ctx.arc(cx, cy - 13, 8, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = COLORS.ink;
-  ctx.beginPath();
-  ctx.arc(cx, cy - 17, 8, Math.PI, 0);
-  ctx.fill();
-  const lookX = player.facing === 'east' ? 2.4 : player.facing === 'west' ? -2.4 : 0;
-  const lookY = player.facing === 'south' ? 1.6 : player.facing === 'north' ? -1.2 : 0;
-  ctx.fillStyle = COLORS.ink;
-  ctx.beginPath();
-  ctx.arc(cx - 3 + lookX, cy - 13 + lookY, 1.4, 0, Math.PI * 2);
-  ctx.arc(cx + 3 + lookX, cy - 13 + lookY, 1.4, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = COLORS.gold;
-  ctx.beginPath();
-  ctx.arc(cx + 11, cy + 3, 4.6, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = COLORS.ink;
-  ctx.lineWidth = 1.4;
-  ctx.stroke();
-}
-
-function drawWraith(ctx, camera, game) {
-  const wraith = game.wraith;
-  if (!wraith) return;
-  const point = cellToPixel(camera, wraith.posX, wraith.posY);
-  const cx = point.x + CELL_PIXELS / 2;
-  const cy = point.y + CELL_PIXELS / 2;
-  const swell = 1 + Math.sin(wraith.pulsePhase) * 0.09;
-
-  ctx.fillStyle = 'rgba(36, 20, 40, 0.30)';
-  ctx.beginPath();
-  ctx.ellipse(cx, point.y + CELL_PIXELS - 6, 15, 5, 0, 0, Math.PI * 2);
-  ctx.fill();
-
-  ctx.fillStyle = COLORS.wraith;
-  ctx.beginPath();
-  const wobble = wraith.pulsePhase;
-  for (let i = 0; i <= 12; i++) {
-    const angle = (i / 12) * Math.PI * 2;
-    const radius = 17 * swell + Math.sin(angle * 3 + wobble) * 2.6;
-    const px = cx + Math.cos(angle) * radius;
-    const py = cy - 3 + Math.sin(angle) * radius * 1.08;
-    if (i === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
+  // Light wells.
+  for (const w of maze.wells) {
+    const s = toScreen(cam, w.x, w.y);
+    const cx = s.x + TILE / 2, cy = s.y + TILE / 2;
+    const pulse = game.reduceMotion ? 0 : Math.sin(t * 2.4 + w.x) * 2;
+    ctx.fillStyle = 'rgba(255,233,168,0.28)';
+    ctx.beginPath(); ctx.arc(cx, cy, 17 + pulse, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffe9a8';
+    ctx.beginPath(); ctx.arc(cx, cy, 8, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = theme.trim; ctx.lineWidth = 2.4;
+    ctx.beginPath(); ctx.arc(cx, cy, 12.5, 0, Math.PI * 2); ctx.stroke();
   }
-  ctx.closePath();
-  ctx.fill();
-
-  ctx.fillStyle = COLORS.wraithEye;
-  ctx.beginPath();
-  ctx.arc(cx - 6, cy - 6, 3, 0, Math.PI * 2);
-  ctx.arc(cx + 6, cy - 6, 3, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(255, 90, 60, 0.8)';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.arc(cx, cy + 3, 6, 0.25 * Math.PI, 0.75 * Math.PI);
-  ctx.stroke();
-
-  ctx.fillStyle = 'rgba(36, 20, 40, 0.55)';
-  for (let i = 0; i < 3; i++) {
-    const drift = Math.sin(wobble * 1.3 + i * 2.1) * 5;
+  // Stars.
+  for (const st of maze.stars) {
+    if (maze.collectedStars.has(cellKey(st.x, st.y))) continue;
+    const s = toScreen(cam, st.x, st.y);
+    const bob = game.reduceMotion ? 0 : Math.sin(t * 3 + st.x * 1.7 + st.y) * 2.4;
+    drawStarShape(ctx, s.x + TILE / 2, s.y + TILE / 2 + bob, 11, '#ffe066');
+  }
+  // Gold keys.
+  for (const k of maze.keys) {
+    if (maze.collectedKeys.has(cellKey(k.x, k.y))) continue;
+    const s = toScreen(cam, k.x, k.y);
+    const bob = game.reduceMotion ? 0 : Math.sin(t * 2.6 + k.x) * 2;
+    ctx.fillStyle = 'rgba(255,215,106,0.3)';
+    ctx.beginPath(); ctx.arc(s.x + TILE / 2, s.y + TILE / 2 + bob, 16, 0, Math.PI * 2); ctx.fill();
+    drawKeyIcon(ctx, s.x + TILE / 2 - 3, s.y + TILE / 2 + bob, 1.25, '#ffd76a');
+  }
+  // Compass stone.
+  if (maze.compassStone && !game.hasCompass) {
+    const s = toScreen(cam, maze.compassStone.x, maze.compassStone.y);
+    const cx = s.x + TILE / 2, cy = s.y + TILE / 2;
+    ctx.fillStyle = '#7ad7ff';
     ctx.beginPath();
-    ctx.arc(cx - 12 + i * 12 + drift, cy + 16 + i * 2, 3.4 - i * 0.6, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.moveTo(cx, cy - 13); ctx.lineTo(cx + 9, cy); ctx.lineTo(cx, cy + 13); ctx.lineTo(cx - 9, cy);
+    ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = '#e8fbff'; ctx.lineWidth = 2; ctx.stroke();
   }
-}
-
-function drawMazeViewport(ctx, game) {
-  const camera = computeCamera(game);
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(VIEW_X, VIEW_Y, VIEW_WIDTH, VIEW_HEIGHT);
-  ctx.clip();
-  ctx.fillStyle = COLORS.parchmentDark;
-  ctx.fillRect(VIEW_X, VIEW_Y, VIEW_WIDTH, VIEW_HEIGHT);
-
-  const grid = game.world.grid;
-  const minCellX = Math.max(0, Math.floor(camera.x));
-  const maxCellX = Math.min(grid.cols - 1, Math.ceil(camera.x + VIEW_CELLS_X));
-  const minCellY = Math.max(0, Math.floor(camera.y));
-  const maxCellY = Math.min(grid.rows - 1, Math.ceil(camera.y + VIEW_CELLS_Y));
-
-  for (let y = minCellY; y <= maxCellY; y++) {
-    for (let x = minCellX; x <= maxCellX; x++) {
-      drawFloorCell(ctx, camera, cellAt(grid, x, y));
+  // Exit portal: gold ring, light beam, EXIT label; chained while locked.
+  {
+    const s = toScreen(cam, maze.exit.x, maze.exit.y);
+    const cx = s.x + TILE / 2, cy = s.y + TILE / 2;
+    const pulse = game.reduceMotion ? 0 : Math.sin(t * 3) * 2.2;
+    const beamGrad = ctx.createLinearGradient(cx, s.y - 130, cx, cy);
+    beamGrad.addColorStop(0, 'rgba(255,224,102,0)');
+    beamGrad.addColorStop(1, game.exitOpen ? 'rgba(255,224,102,0.5)' : 'rgba(255,224,102,0.18)');
+    ctx.fillStyle = beamGrad;
+    ctx.fillRect(cx - 13, s.y - 130, 26, 130 + TILE / 2);
+    // Halo so the portal reads even in a corner cell.
+    const halo = ctx.createRadialGradient(cx, cy, 4, cx, cy, 46);
+    halo.addColorStop(0, game.exitOpen ? 'rgba(84,255,224,0.5)' : 'rgba(255,224,102,0.3)');
+    halo.addColorStop(1, 'rgba(84,255,224,0)');
+    ctx.fillStyle = halo;
+    ctx.beginPath(); ctx.arc(cx, cy, 46, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = game.exitOpen ? '#37e0c8' : '#5a6b7a';
+    ctx.beginPath(); ctx.ellipse(cx, cy, 15 + pulse * 0.4, 19 + pulse * 0.5, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#ffe066'; ctx.lineWidth = 3.4;
+    ctx.beginPath(); ctx.ellipse(cx, cy, 15 + pulse * 0.4, 19 + pulse * 0.5, 0, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#fff7d6';
+    ctx.beginPath(); ctx.ellipse(cx, cy, 6.5, 10, 0, 0, Math.PI * 2); ctx.fill();
+    if (!game.exitOpen) {
+      ctx.strokeStyle = '#d8d8e8'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(cx - 13, cy - 8); ctx.lineTo(cx + 13, cy + 8); ctx.moveTo(cx + 13, cy - 8); ctx.lineTo(cx - 13, cy + 8); ctx.stroke();
+      ctx.fillStyle = '#ffd76a';
+      ctx.fillRect(cx - 5, cy - 4, 10, 9);
     }
+    // The EXIT label itself is drawn after the walls (drawExitLabel).
   }
-  for (const tile of game.world.cracked.values()) drawCrackedTile(ctx, camera, tile);
-  for (const well of game.world.wells) drawInkWell(ctx, camera, well, game.clock);
-  drawChalkMarks(ctx, camera, game);
-  drawPathDots(ctx, camera, game);
-  drawExitGate(ctx, camera, game);
-  for (const key of game.world.keys) {
-    if (!key.taken) drawKey(ctx, camera, key, game.clock);
-  }
-  for (const star of game.world.stars) {
-    if (!star.taken) drawCompassStar(ctx, camera, star, game.clock);
-  }
-  if (game.world.compassStone && !game.world.compassStone.taken) {
-    drawCompassStone(ctx, camera, game.world.compassStone, game.clock);
-  }
-  drawOneWayArrows(ctx, camera, game);
-  drawWalls(ctx, camera, game);
-  drawWraith(ctx, camera, game);
-  drawCartographer(ctx, camera, game);
-
-  // Wraith warning vignette when it closes in.
-  if (game.wraith && game.screen === 'playing') {
-    const gap = Math.hypot(game.wraith.posX - game.player.posX, game.wraith.posY - game.player.posY);
-    if (gap < 4) {
-      const strength = (4 - gap) / 4;
-      ctx.strokeStyle = 'rgba(181, 52, 31,' + (0.25 + strength * 0.45) + ')';
-      ctx.lineWidth = 10;
-      ctx.strokeRect(VIEW_X + 5, VIEW_Y + 5, VIEW_WIDTH - 10, VIEW_HEIGHT - 10);
-    }
-  }
-  ctx.restore();
-
-  ctx.strokeStyle = COLORS.wall;
-  ctx.lineWidth = 4;
-  ctx.strokeRect(VIEW_X, VIEW_Y, VIEW_WIDTH, VIEW_HEIGHT);
-}
-
-function hudStat(ctx, label, value, x, y) {
-  ctx.fillStyle = COLORS.hudDim;
-  ctx.font = 'bold 14px Georgia, serif';
-  ctx.textAlign = 'left';
-  ctx.fillText(label, x, y);
-  ctx.fillStyle = COLORS.hudText;
-  ctx.font = 'bold 27px Georgia, serif';
-  ctx.fillText(value, x, y + 30);
-}
-
-function drawHudBar(ctx, game) {
-  ctx.fillStyle = COLORS.panel;
-  ctx.fillRect(12, 12, CANVAS_WIDTH - 24, 66);
-  ctx.strokeStyle = COLORS.panelEdge;
-  ctx.lineWidth = 3;
-  ctx.strokeRect(12, 12, CANVAS_WIDTH - 24, 66);
-
-  ctx.textAlign = 'left';
-  ctx.fillStyle = COLORS.goldBright;
-  ctx.font = 'bold 24px Georgia, serif';
-  ctx.fillText('INKBOUND ATLAS', 28, 42);
-  ctx.fillStyle = COLORS.hudDim;
-  ctx.font = 'bold 15px Georgia, serif';
-  ctx.fillText(game.world.definition.name, 28, 66);
-
-  hudStat(ctx, 'TIME', formatTime(game.elapsed), 330, 34);
-  hudStat(ctx, 'STEPS', String(game.player.steps), 500, 34);
-  hudStat(ctx, 'KEYS', keysHeld(game.world) + '/' + game.world.definition.keysNeeded, 640, 34);
-  hudStat(ctx, 'STARS', starsHeld(game.world) + '/' + game.world.stars.length, 760, 34);
-
-  // Ink meter: sprinting spends it, wells refill it.
-  ctx.fillStyle = COLORS.hudDim;
-  ctx.font = 'bold 14px Georgia, serif';
-  ctx.fillText('INK — hold SHIFT to sprint', 890, 34);
-  ctx.fillStyle = '#17100a';
-  ctx.fillRect(890, 42, 250, 18);
-  const inkWidth = (game.player.ink / 100) * 250;
-  ctx.fillStyle = game.player.ink > 25 ? COLORS.tealBright : COLORS.danger;
-  ctx.fillRect(890, 42, inkWidth, 18);
-  ctx.strokeStyle = COLORS.panelEdge;
-  ctx.lineWidth = 2;
-  ctx.strokeRect(890, 42, 250, 18);
-  ctx.fillStyle = COLORS.hudText;
-  ctx.font = 'bold 15px Georgia, serif';
-  ctx.fillText(Math.round(game.player.ink) + '', 1150, 57);
-
-  if (game.sound.isMuted()) {
-    ctx.fillStyle = COLORS.hudDim;
-    ctx.font = 'bold 14px Georgia, serif';
-    ctx.textAlign = 'right';
-    ctx.fillText('MUTED (M)', CANVAS_WIDTH - 28, 70);
-    ctx.textAlign = 'left';
+  // Start gate marker.
+  {
+    const s = toScreen(cam, maze.start.x, maze.start.y);
+    ctx.strokeStyle = 'rgba(255,255,255,0.5)'; ctx.lineWidth = 2;
+    ctx.strokeRect(s.x + 8.5, s.y + 8.5, TILE - 17, TILE - 17);
   }
 }
 
-function drawSidePanel(ctx, game) {
-  ctx.fillStyle = COLORS.panel;
-  ctx.fillRect(PANEL_X, PANEL_Y, PANEL_WIDTH, 550);
-  ctx.strokeStyle = COLORS.panelEdge;
-  ctx.lineWidth = 3;
-  ctx.strokeRect(PANEL_X, PANEL_Y, PANEL_WIDTH, 550);
-
-  ctx.fillStyle = COLORS.hudText;
-  ctx.font = 'bold 20px Georgia, serif';
-  ctx.textAlign = 'left';
-  ctx.fillText('CHART — fills as you explore', PANEL_X + 16, PANEL_Y + 30);
-
-  drawMinimap(ctx, game.world, game.explored, game.player, game.wraith);
-
-  const totalCells = game.world.grid.cols * game.world.grid.rows;
-  const exploredPercent = Math.round((game.explored.size / totalCells) * 100);
-  ctx.fillStyle = COLORS.goldBright;
-  ctx.font = 'bold 17px Georgia, serif';
-  ctx.fillText(exploredPercent + '% of the chart inked', PANEL_X + 16, PANEL_Y + 326);
-
-  drawCompass(ctx, PANEL_X + 62, PANEL_Y + 392, 46, compassAngle(game), game.compassFound);
-  ctx.fillStyle = COLORS.hudText;
+// EXIT label on its own pass so walls never cover it.
+function drawExitLabel(ctx, game, cam) {
+  const s = toScreen(cam, game.maze.exit.x, game.maze.exit.y);
+  if (s.x < VIEW.x - TILE || s.y < VIEW.y - TILE || s.x > VIEW.x + VIEW.w || s.y > VIEW.y + VIEW.h) return;
+  const cx = s.x + TILE / 2;
   ctx.font = 'bold 16px Georgia, serif';
-  ctx.fillText(game.compassFound ? 'Compass points to the gate' : 'Compass spins wild…', PANEL_X + 122, PANEL_Y + 384);
-  ctx.fillStyle = COLORS.hudDim;
-  ctx.font = '15px Georgia, serif';
-  ctx.fillText(game.compassFound ? 'Follow the red needle.' : 'Find the compass stone.', PANEL_X + 122, PANEL_Y + 406);
+  ctx.textAlign = 'center';
+  const labelY = s.y - 10 < VIEW.y + 18 ? s.y + TILE + 17 : s.y - 10;
+  const labelX = Math.max(VIEW.x + 30, Math.min(VIEW.x + VIEW.w - 30, cx));
+  ctx.fillStyle = 'rgba(8,10,28,0.9)';
+  roundRect(ctx, labelX - 27, labelY - 15, 54, 21, 6); ctx.fill();
+  ctx.strokeStyle = '#ffe066'; ctx.lineWidth = 1.4;
+  roundRect(ctx, labelX - 27, labelY - 15, 54, 21, 6); ctx.stroke();
+  ctx.fillStyle = '#ffe066';
+  ctx.fillText('EXIT', labelX, labelY);
+}
 
-  // Legend: every mark on the chart, named.
-  const legendY = PANEL_Y + 452;
-  ctx.font = 'bold 15px Georgia, serif';
-  ctx.fillStyle = COLORS.gold;
+function drawPlayer(ctx, game, cam) {
+  const pos = moverPos(game.player);
+  const s = toScreen(cam, pos.x, pos.y);
+  const cx = s.x + TILE / 2, cy = s.y + TILE / 2;
+  const bob = game.player.moving && !game.reduceMotion ? Math.sin(game.time * 14) * 1.8 : 0;
+  // Cloak body.
+  ctx.fillStyle = '#c93a55';
   ctx.beginPath();
-  ctx.arc(PANEL_X + 24, legendY - 5, 6, 0, Math.PI * 2);
+  ctx.moveTo(cx, cy - 17 + bob);
+  ctx.quadraticCurveTo(cx + 15, cy - 5 + bob, cx + 13, cy + 16);
+  ctx.lineTo(cx - 13, cy + 16);
+  ctx.quadraticCurveTo(cx - 15, cy - 5 + bob, cx, cy - 17 + bob);
   ctx.fill();
-  ctx.fillStyle = COLORS.hudText;
-  ctx.fillText('gold key opens the gate', PANEL_X + 40, legendY);
-  ctx.fillStyle = COLORS.tealBright;
+  ctx.strokeStyle = '#ffd76a'; ctx.lineWidth = 2.2; ctx.stroke();
+  // Hooded head.
+  ctx.fillStyle = '#f2c79b';
+  ctx.beginPath(); ctx.arc(cx, cy - 8 + bob, 8.6, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#7a1f30'; ctx.lineWidth = 2.6;
+  ctx.beginPath(); ctx.arc(cx, cy - 8 + bob, 8.6, Math.PI * 0.95, Math.PI * 2.05); ctx.stroke();
+  // Lantern in hand, swung toward facing.
+  const d = DIR[game.player.dir];
+  const lx = cx + d.dx * 14 + 6, ly = cy + 4 + d.dy * 10 + bob;
+  ctx.strokeStyle = '#5a3d14'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(cx + 6, cy + 2 + bob); ctx.lineTo(lx, ly - 6); ctx.stroke();
+  ctx.fillStyle = '#3a2a10';
+  ctx.fillRect(lx - 5, ly - 6, 10, 12);
+  ctx.fillStyle = '#ffcf5e';
+  ctx.fillRect(lx - 3.4, ly - 4, 6.8, 8);
+  ctx.fillStyle = 'rgba(255,207,94,0.35)';
+  ctx.beginPath(); ctx.arc(lx, ly, 11, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawEnemy(ctx, game, cam, mover, kind) {
+  const pos = moverPos(mover);
+  const s = toScreen(cam, pos.x, pos.y);
+  const cx = s.x + TILE / 2, cy = s.y + TILE / 2;
+  const sway = game.reduceMotion ? 0 : Math.sin(game.time * 5 + mover.cx * 2) * 2;
+  ctx.fillStyle = kind === 'chaser' ? '#17102b' : '#241733';
   ctx.beginPath();
-  ctx.arc(PANEL_X + 24, legendY + 19, 6, 0, Math.PI * 2);
+  ctx.moveTo(cx, cy - 18);
+  ctx.quadraticCurveTo(cx + 16, cy - 7, cx + 14 + sway, cy + 15);
+  ctx.lineTo(cx + 6, cy + 10); ctx.lineTo(cx, cy + 16); ctx.lineTo(cx - 6, cy + 10); ctx.lineTo(cx - 14 + sway, cy + 15);
+  ctx.quadraticCurveTo(cx - 16, cy - 7, cx, cy - 18);
   ctx.fill();
-  ctx.fillStyle = COLORS.hudText;
-  ctx.fillText('compass star = score', PANEL_X + 40, legendY + 24);
-  ctx.fillStyle = COLORS.wraithEye;
-  ctx.beginPath();
-  ctx.arc(PANEL_X + 24, legendY + 43, 6, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = COLORS.hudText;
-  ctx.fillText('red = Ink Wraith — run!', PANEL_X + 40, legendY + 48);
-  ctx.fillStyle = COLORS.hudDim;
-  ctx.font = '14px Georgia, serif';
-  ctx.fillText('Cracked tiles collapse behind you.', PANEL_X + 16, legendY + 74);
-  ctx.fillText('Teal arrows flow one way only.', PANEL_X + 16, legendY + 94);
-}
-
-function drawHintBar(ctx, game) {
-  ctx.fillStyle = COLORS.panel;
-  ctx.fillRect(12, 656, CANVAS_WIDTH - 24, 52);
-  ctx.strokeStyle = COLORS.panelEdge;
-  ctx.lineWidth = 3;
-  ctx.strokeRect(12, 656, CANVAS_WIDTH - 24, 52);
-  ctx.fillStyle = COLORS.hudText;
-  ctx.font = 'bold 17px Georgia, serif';
-  ctx.textAlign = 'left';
-  ctx.fillText('WASD / arrows move · CLICK a cell to walk there · SHIFT sprint · E chalk mark · P pause · R restart · M mute', 28, 689);
-}
-
-function drawMessageToast(ctx, game) {
-  if (!game.message || game.messageTimer <= 0) return;
-  const alpha = Math.min(1, game.messageTimer / 0.4);
-  ctx.save();
-  ctx.globalAlpha = alpha;
-  ctx.font = 'bold 23px Georgia, serif';
-  const width = ctx.measureText(game.message).width + 44;
-  const x = VIEW_X + (VIEW_WIDTH - width) / 2;
-  ctx.fillStyle = COLORS.panel;
-  ctx.fillRect(x, VIEW_Y + 14, width, 46);
-  ctx.strokeStyle = COLORS.gold;
-  ctx.lineWidth = 2.5;
-  ctx.strokeRect(x, VIEW_Y + 14, width, 46);
-  ctx.fillStyle = COLORS.hudText;
-  ctx.textAlign = 'center';
-  ctx.fillText(game.message, VIEW_X + VIEW_WIDTH / 2, VIEW_Y + 45);
-  ctx.restore();
-}
-
-function drawButton(ctx, rect, label, highlighted) {
-  ctx.fillStyle = highlighted ? COLORS.teal : COLORS.panel;
-  ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
-  ctx.strokeStyle = COLORS.gold;
-  ctx.lineWidth = 3;
-  ctx.strokeRect(rect.x, rect.y, rect.width, rect.height);
-  ctx.fillStyle = COLORS.hudText;
-  ctx.font = 'bold 26px Georgia, serif';
-  ctx.textAlign = 'center';
-  ctx.fillText(label, rect.x + rect.width / 2, rect.y + rect.height / 2 + 9);
-}
-
-function drawTitleScreen(ctx, game) {
-  drawMazeViewport(ctx, game);
-  ctx.fillStyle = 'rgba(30, 19, 10, 0.62)';
-  ctx.fillRect(VIEW_X, VIEW_Y, VIEW_WIDTH, VIEW_HEIGHT);
-
-  const centerX = VIEW_X + VIEW_WIDTH / 2;
-  ctx.textAlign = 'center';
-  ctx.fillStyle = COLORS.goldBright;
-  ctx.font = 'bold 58px Georgia, serif';
-  ctx.fillText('INKBOUND ATLAS', centerX, 192);
-  ctx.fillStyle = COLORS.hudText;
-  ctx.font = 'italic 21px Georgia, serif';
-  ctx.fillText('You are the cartographer trapped in a living ink maze.', centerX, 230);
-  ctx.fillText('Chart every level. Reach the Compass Tower.', centerX, 258);
-
-  ctx.font = 'bold 19px Georgia, serif';
-  ctx.fillStyle = COLORS.hudText;
-  const lines = [
-    'WASD / arrows move — or CLICK a cell to walk there',
-    'SHIFT sprints on ink · wells refill · E drops chalk',
-    'Find gold keys, open the glowing gate, beat the clock',
-    'Cracked tiles collapse behind you — wrong turns cost',
-    'From level 3 the Ink Wraith hunts you. Sprint!',
-  ];
-  lines.forEach((line, index) => {
-    ctx.fillText(line, centerX, 312 + index * 32);
-  });
-
-  ctx.fillStyle = COLORS.hudDim;
-  ctx.font = '15px Georgia, serif';
-  ctx.fillText('The chart fills as you explore · every run is timed and counted', centerX, 474);
-
-  drawButton(ctx, TITLE_START_BUTTON, 'START — LEVEL 1', true);
-  drawButton(ctx, TITLE_LEVELS_BUTTON, 'CHOOSE LEVEL', false);
-}
-
-function drawLevelSelect(ctx, game) {
-  ctx.fillStyle = 'rgba(30, 19, 10, 0.88)';
-  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-  ctx.textAlign = 'center';
-  ctx.fillStyle = COLORS.goldBright;
-  ctx.font = 'bold 52px Georgia, serif';
-  ctx.fillText('CHOOSE YOUR CHART', CANVAS_WIDTH / 2, 140);
-  ctx.fillStyle = COLORS.hudText;
-  ctx.font = '21px Georgia, serif';
-  ctx.fillText('Finish a level to unlock the next. Click a card or press 1–5.', CANVAS_WIDTH / 2, 182);
-
-  game.levels.forEach((level, index) => {
-    const rect = levelCardRect(index);
-    const unlocked = index <= game.unlockedLevel;
-    ctx.fillStyle = unlocked ? COLORS.parchment : '#4a3a28';
-    ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
-    ctx.strokeStyle = unlocked ? COLORS.gold : COLORS.panelEdge;
-    ctx.lineWidth = 3;
-    ctx.strokeRect(rect.x, rect.y, rect.width, rect.height);
-    ctx.fillStyle = unlocked ? COLORS.ink : COLORS.hudDim;
-    ctx.font = 'bold 44px Georgia, serif';
-    ctx.fillText(String(index + 1), rect.x + rect.width / 2, rect.y + 56);
-    ctx.font = 'bold 16px Georgia, serif';
-    const shortName = level.name.split('·')[1] ? level.name.split('·')[1].trim() : level.name;
-    ctx.fillText(shortName, rect.x + rect.width / 2, rect.y + 92);
-    ctx.font = '15px Georgia, serif';
-    ctx.fillText(level.cols + ' × ' + level.rows + ' maze', rect.x + rect.width / 2, rect.y + 118);
-    ctx.fillText(level.keysNeeded > 0 ? level.keysNeeded + ' key' + (level.keysNeeded > 1 ? 's' : '') : 'open gate', rect.x + rect.width / 2, rect.y + 140);
-    ctx.fillText(level.wraith ? 'Wraith haunts it' : 'No wraith', rect.x + rect.width / 2, rect.y + 162);
-    const rating = game.ratings[index] || 0;
-    ctx.font = 'bold 22px Georgia, serif';
-    ctx.fillStyle = unlocked ? COLORS.gold : COLORS.hudDim;
-    ctx.fillText('★'.repeat(rating) + '☆'.repeat(3 - rating), rect.x + rect.width / 2, rect.y + 194);
-    if (!unlocked) {
-      ctx.fillStyle = COLORS.hudText;
-      ctx.font = 'bold 17px Georgia, serif';
-      ctx.fillText('LOCKED', rect.x + rect.width / 2, rect.y + 56 + 44);
-    }
-  });
-
-  ctx.fillStyle = COLORS.hudDim;
-  ctx.font = '17px Georgia, serif';
-  ctx.fillText('ESC returns to the title', CANVAS_WIDTH / 2, 580);
-}
-
-function drawPauseOverlay(ctx) {
-  ctx.fillStyle = 'rgba(30, 19, 10, 0.66)';
-  ctx.fillRect(VIEW_X, VIEW_Y, VIEW_WIDTH, VIEW_HEIGHT);
-  ctx.textAlign = 'center';
-  ctx.fillStyle = COLORS.goldBright;
-  ctx.font = 'bold 58px Georgia, serif';
-  ctx.fillText('PAUSED', VIEW_X + VIEW_WIDTH / 2, VIEW_Y + 240);
-  ctx.fillStyle = COLORS.hudText;
-  ctx.font = 'bold 22px Georgia, serif';
-  ctx.fillText('P resume · R restart level · ESC choose level', VIEW_X + VIEW_WIDTH / 2, VIEW_Y + 292);
-}
-
-function drawWinScreen(ctx, game) {
-  const result = game.lastResult;
-  ctx.fillStyle = 'rgba(30, 19, 10, 0.78)';
-  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-  ctx.fillStyle = COLORS.parchment;
-  ctx.fillRect(340, 110, 600, 500);
-  ctx.strokeStyle = COLORS.gold;
-  ctx.lineWidth = 5;
-  ctx.strokeRect(340, 110, 600, 500);
-
-  ctx.textAlign = 'center';
-  ctx.fillStyle = COLORS.tealDark;
-  ctx.font = 'bold 46px Georgia, serif';
-  ctx.fillText(game.completedAll ? 'THE COMPASS TOWER IS YOURS!' : 'LEVEL COMPLETE!', CANVAS_WIDTH / 2, 186);
-  ctx.fillStyle = COLORS.ink;
-  ctx.font = 'bold 24px Georgia, serif';
-  ctx.fillText(result.levelName, CANVAS_WIDTH / 2, 226);
-
-  ctx.fillStyle = COLORS.gold;
-  ctx.font = 'bold 64px Georgia, serif';
-  ctx.fillText('★'.repeat(result.rating) + '☆'.repeat(3 - result.rating), CANVAS_WIDTH / 2, 300);
-
-  ctx.fillStyle = COLORS.ink;
-  ctx.font = 'bold 28px Georgia, serif';
-  ctx.fillText('TIME   ' + formatTime(result.seconds), CANVAS_WIDTH / 2, 364);
-  ctx.fillText('STEPS   ' + result.steps, CANVAS_WIDTH / 2, 404);
-  ctx.fillText('COMPASS STARS   ' + result.stars + ' / ' + result.starsTotal, CANVAS_WIDTH / 2, 444);
-  ctx.font = '19px Georgia, serif';
-  ctx.fillStyle = COLORS.inkSoft;
-  ctx.fillText('Chart inked: ' + result.exploredPercent + '% · Wraith catches: ' + result.catches, CANVAS_WIDTH / 2, 480);
-
-  if (!game.completedAll) {
-    drawButton(ctx, WIN_NEXT_BUTTON, 'NEXT LEVEL (ENTER)', true);
-  } else {
-    drawButton(ctx, WIN_NEXT_BUTTON, 'PLAY AGAIN (ENTER)', true);
+  ctx.strokeStyle = kind === 'chaser' ? '#a06bff' : '#6a5da8'; ctx.lineWidth = 2.2; ctx.stroke();
+  // Glowing eyes.
+  const eyeColour = game.colourblind ? '#ffffff' : '#ff3b30';
+  ctx.fillStyle = eyeColour;
+  ctx.beginPath(); ctx.arc(cx - 5.2, cy - 6, 3.2, 0, Math.PI * 2); ctx.arc(cx + 5.2, cy - 6, 3.2, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(255,59,48,0.3)';
+  ctx.beginPath(); ctx.arc(cx, cy - 5, 9, 0, Math.PI * 2); ctx.fill();
+  if (kind === 'patrol') {
+    ctx.fillStyle = '#cfc4ff';
+    ctx.font = 'bold 11px Georgia, serif'; ctx.textAlign = 'center';
+    ctx.fillText('PATROL', cx, cy + 24);
   }
-  drawButton(ctx, WIN_LEVELS_BUTTON, 'CHOOSE LEVEL (ESC)', false);
+}
+
+function drawParticles(ctx, game, cam) {
+  for (const p of game.particles) {
+    const s = toScreen(cam, p.x, p.y);
+    ctx.globalAlpha = Math.max(0, 1 - p.age / p.life);
+    ctx.fillStyle = p.colour;
+    ctx.beginPath(); ctx.arc(s.x, s.y, p.size, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawLanternLight(ctx, game, cam) {
+  const pos = moverPos(game.player);
+  const s = toScreen(cam, pos.x + 0.5, pos.y + 0.5);
+  const radius = (2.4 + (game.stamina / 100) * 1.7) * TILE;
+  const grad = ctx.createRadialGradient(s.x, s.y, radius * 0.35, s.x, s.y, radius * 2.1);
+  grad.addColorStop(0, 'rgba(255,196,92,0.20)');
+  grad.addColorStop(0.45, 'rgba(10,8,30,0.06)');
+  grad.addColorStop(1, 'rgba(4,4,18,0.62)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(VIEW.x, VIEW.y, VIEW.w, VIEW.h);
+}
+
+function formatTime(seconds) {
+  const m = Math.floor(seconds / 60), s = Math.floor(seconds % 60);
+  return m + ':' + String(s).padStart(2, '0');
+}
+
+function drawHud(ctx, game, theme) {
+  ctx.fillStyle = '#101736';
+  ctx.fillRect(0, 0, 1280, 60);
+  ctx.strokeStyle = theme.trim; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, 60); ctx.lineTo(1280, 60); ctx.stroke();
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#ffe9b8';
+  ctx.font = 'bold 21px Georgia, serif';
+  ctx.fillText('EMBERWICK ATLAS', 16, 27);
+  ctx.font = '15px Georgia, serif';
+  ctx.fillStyle = '#cdbf9e';
+  ctx.fillText(game.config.name + (game.daily ? ' (daily seed)' : ''), 16, 50);
+  // Time and steps: the run is timed and counted, big.
+  ctx.font = 'bold 24px Georgia, serif';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText('⏱ ' + formatTime(game.elapsed), 330, 38);
+  ctx.fillText('Steps ' + game.steps, 500, 38);
+  // Keys and stars.
+  for (let i = 0; i < game.config.keys; i++) {
+    drawKeyIcon(ctx, 665 + i * 34, 30, 1.05, i < game.keysHeld ? '#ffd76a' : 'rgba(255,215,106,0.3)');
+  }
+  ctx.font = 'bold 20px Georgia, serif';
+  ctx.fillStyle = '#ffe066';
+  ctx.fillText('★ ' + game.starsHeld + '/' + game.config.stars, 665 + game.config.keys * 34 + 16, 38);
+  // Stamina / lantern meter.
+  ctx.font = '14px Georgia, serif';
+  ctx.fillStyle = '#cdbf9e';
+  ctx.fillText('Lantern', 920, 24);
+  ctx.fillStyle = '#26305e';
+  ctx.fillRect(920, 30, 170, 14);
+  ctx.fillStyle = game.stamina > 25 ? '#ffcf5e' : '#ff7a5e';
+  ctx.fillRect(920, 30, 170 * (game.stamina / 100), 14);
+  ctx.strokeStyle = '#c9a24b'; ctx.lineWidth = 1.4;
+  ctx.strokeRect(920.5, 30.5, 170, 14);
+  ctx.font = 'bold 19px Georgia, serif';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText('Mapped ' + game.mappedPercent + '%', 1115, 38);
+}
+
+function drawMinimap(ctx, game, theme) {
+  const maze = game.maze;
+  ctx.fillStyle = '#101736';
+  roundRect(ctx, PANEL.x, PANEL.y, PANEL.w, PANEL.h, 10); ctx.fill();
+  ctx.strokeStyle = theme.trim; ctx.lineWidth = 2;
+  roundRect(ctx, PANEL.x, PANEL.y, PANEL.w, PANEL.h, 10); ctx.stroke();
+  ctx.fillStyle = '#ffe9b8';
+  ctx.font = 'bold 18px Georgia, serif'; ctx.textAlign = 'left';
+  ctx.fillText('Atlas map — ' + game.mappedPercent + '% charted', PANEL.x + 14, PANEL.y + 26);
+
+  const mapBox = { x: PANEL.x + 14, y: PANEL.y + 38, w: PANEL.w - 28, h: 300 };
+  const scale = Math.min(mapBox.w / maze.w, mapBox.h / maze.h);
+  const ox = mapBox.x + (mapBox.w - maze.w * scale) / 2;
+  const oy = mapBox.y + (mapBox.h - maze.h * scale) / 2;
+  ctx.fillStyle = '#070a1c';
+  ctx.fillRect(mapBox.x, mapBox.y, mapBox.w, mapBox.h);
+  for (let y = 0; y < maze.h; y++) for (let x = 0; x < maze.w; x++) {
+    if (!game.explored.has(cellKey(x, y))) continue;
+    ctx.fillStyle = theme.floorB;
+    ctx.fillRect(ox + x * scale, oy + y * scale, scale, scale);
+    ctx.strokeStyle = theme.wallTop; ctx.lineWidth = Math.max(1, scale * 0.14);
+    const bits = maze.walls[y * maze.w + x];
+    ctx.beginPath();
+    if (bits & DIR.N.bit) { ctx.moveTo(ox + x * scale, oy + y * scale); ctx.lineTo(ox + (x + 1) * scale, oy + y * scale); }
+    if (bits & DIR.W.bit) { ctx.moveTo(ox + x * scale, oy + y * scale); ctx.lineTo(ox + x * scale, oy + (y + 1) * scale); }
+    if (bits & DIR.E.bit) { ctx.moveTo(ox + (x + 1) * scale, oy + y * scale); ctx.lineTo(ox + (x + 1) * scale, oy + (y + 1) * scale); }
+    if (bits & DIR.S.bit) { ctx.moveTo(ox + x * scale, oy + (y + 1) * scale); ctx.lineTo(ox + (x + 1) * scale, oy + (y + 1) * scale); }
+    ctx.stroke();
+  }
+  const dot = (cx, cy, r, colour) => {
+    ctx.fillStyle = colour;
+    ctx.beginPath(); ctx.arc(ox + (cx + 0.5) * scale, oy + (cy + 0.5) * scale, r, 0, Math.PI * 2); ctx.fill();
+  };
+  for (const w of maze.wells) if (game.explored.has(cellKey(w.x, w.y))) dot(w.x, w.y, 3.4, '#ffe9a8');
+  for (const st of maze.stars) if (!maze.collectedStars.has(cellKey(st.x, st.y)) && game.explored.has(cellKey(st.x, st.y))) dot(st.x, st.y, 3.2, '#ffe066');
+  for (const k of maze.keys) if (!maze.collectedKeys.has(cellKey(k.x, k.y)) && game.explored.has(cellKey(k.x, k.y))) dot(k.x, k.y, 4.2, '#ffd76a');
+  if (game.explored.has(cellKey(maze.exit.x, maze.exit.y))) {
+    dot(maze.exit.x, maze.exit.y, 5.4, theme.accent);
+    ctx.fillStyle = '#ffe066'; ctx.font = 'bold 11px Georgia, serif'; ctx.textAlign = 'center';
+    const exLabelX = Math.max(mapBox.x + 16, Math.min(mapBox.x + mapBox.w - 16, ox + (maze.exit.x + 0.5) * scale));
+    ctx.fillText('EXIT', exLabelX, Math.max(mapBox.y + 11, oy + maze.exit.y * scale - 3));
+  }
+  const p = game.player;
+  const enemies = [...game.chasers.map((c) => c.mover), ...game.patrols.map((q) => q.mover)];
+  for (const m of enemies) {
+    if (Math.abs(m.cx - p.cx) + Math.abs(m.cy - p.cy) <= 6 && game.explored.has(cellKey(m.cx, m.cy))) dot(m.cx, m.cy, 4, '#ff3b30');
+  }
+  dot(p.cx, p.cy, 4.6, '#ffffff');
+  ctx.strokeStyle = '#ffcf5e'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(ox + (p.cx + 0.5) * scale, oy + (p.cy + 0.5) * scale, 7, 0, Math.PI * 2); ctx.stroke();
+
+  // Compass.
+  const compX = PANEL.x + 58, compY = PANEL.y + 402;
+  ctx.fillStyle = '#1d2650';
+  ctx.beginPath(); ctx.arc(compX, compY, 42, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = theme.trim; ctx.lineWidth = 2.4; ctx.stroke();
+  ctx.fillStyle = '#cdbf9e'; ctx.font = 'bold 13px Georgia, serif'; ctx.textAlign = 'center';
+  ctx.fillText('N', compX, compY - 30); ctx.fillText('S', compX, compY + 40);
+  ctx.fillText('W', compX - 32, compY + 4); ctx.fillText('E', compX + 32, compY + 4);
+  const angle = game.compassAngle();
+  ctx.save();
+  ctx.translate(compX, compY);
+  ctx.rotate(angle);
+  ctx.fillStyle = game.hasCompass ? theme.accent : '#8a7a5a';
+  ctx.beginPath(); ctx.moveTo(30, 0); ctx.lineTo(-8, -6); ctx.lineTo(-8, 6); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = '#ffe9b8'; ctx.font = '13.5px Georgia, serif'; ctx.textAlign = 'left';
+  ctx.fillText(game.hasCompass ? 'Compass → EXIT' : 'Compass spins wild…', PANEL.x + 112, compY - 8);
+  ctx.fillStyle = '#cdbf9e';
+  ctx.fillText(game.hasCompass ? 'The stone steadies it.' : 'Find the compass stone.', PANEL.x + 112, compY + 12);
+
+  // Legend + run stats.
+  const ly = PANEL.y + 472;
+  ctx.font = '15px Georgia, serif'; ctx.fillStyle = '#ffe9b8';
+  ctx.fillText('Legend', PANEL.x + 14, ly);
+  ctx.font = '14px Georgia, serif'; ctx.fillStyle = '#e8dcc0';
+  const rows = [
+    ['#ffffff', 'You (lantern explorer)'], ['#ff3b30', 'Shadow — caught = +' + 10 + 's'],
+    ['#ffd76a', 'Gold key — opens the EXIT'], ['#ffe066', 'Star — raises your rating'],
+    [theme.accent, 'One-way gate arrow / EXIT'], ['#ffe9a8', 'Light well — refills lantern'],
+  ];
+  rows.forEach(([colour, label], i) => {
+    ctx.fillStyle = colour;
+    ctx.beginPath(); ctx.arc(PANEL.x + 22, ly + 18 + i * 21, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#e8dcc0';
+    ctx.fillText(label, PANEL.x + 36, ly + 23 + i * 21);
+  });
+}
+
+function drawToast(ctx, game) {
+  if (!game.toast || game.time > game.toastUntil) return;
+  ctx.font = 'bold 19px Georgia, serif';
+  const w = ctx.measureText(game.toast).width + 36;
+  const x = VIEW.x + (VIEW.w - w) / 2, y = VIEW.y + VIEW.h - 52;
+  ctx.fillStyle = 'rgba(10,12,34,0.88)';
+  roundRect(ctx, x, y, w, 38, 9); ctx.fill();
+  ctx.strokeStyle = '#c9a24b'; ctx.lineWidth = 1.6;
+  roundRect(ctx, x, y, w, 38, 9); ctx.stroke();
+  ctx.fillStyle = '#ffe9b8'; ctx.textAlign = 'center';
+  ctx.fillText(game.toast, VIEW.x + VIEW.w / 2, y + 25);
+}
+
+function overlayPanel(ctx, w, h) {
+  const x = (1280 - w) / 2, y = (720 - h) / 2;
+  ctx.fillStyle = 'rgba(6,8,24,0.52)';
+  ctx.fillRect(0, 0, 1280, 720);
+  ctx.fillStyle = '#141b3d';
+  roundRect(ctx, x, y, w, h, 14); ctx.fill();
+  ctx.strokeStyle = '#c9a24b'; ctx.lineWidth = 2.6;
+  roundRect(ctx, x, y, w, h, 14); ctx.stroke();
+  return { x, y };
+}
+
+function drawButton(ctx, game, id, x, y, w, h, label, enabled) {
+  game.uiButtons.push({ id, x, y, w, h, enabled });
+  ctx.fillStyle = enabled ? '#2a3770' : '#1a2040';
+  roundRect(ctx, x, y, w, h, 8); ctx.fill();
+  ctx.strokeStyle = enabled ? '#ffd76a' : '#4a5070'; ctx.lineWidth = 1.8;
+  roundRect(ctx, x, y, w, h, 8); ctx.stroke();
+  ctx.fillStyle = enabled ? '#ffe9b8' : '#7a7f96';
+  ctx.font = 'bold 16px Georgia, serif'; ctx.textAlign = 'center';
+  ctx.fillText(label, x + w / 2, y + h / 2 + 6);
+}
+
+function drawTitle(ctx, game) {
+  const { x, y } = overlayPanel(ctx, 640, 520);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffe066';
+  ctx.font = 'bold 44px Georgia, serif';
+  ctx.fillText('EMBERWICK ATLAS', 640, y + 66);
+  ctx.font = '17px Georgia, serif'; ctx.fillStyle = '#e8dcc0';
+  ctx.fillText('Chart six living night-mazes by lantern light.', 640, y + 96);
+  ctx.fillText('Find the gold keys, dodge the shadows, reach the EXIT.', 640, y + 120);
+  ctx.font = 'bold 16px Georgia, serif'; ctx.fillStyle = '#ffe9b8';
+  ctx.fillText('Choose a page of the atlas:', 640, y + 156);
+  LEVELS.forEach((lvl, i) => {
+    const bx = x + 40 + (i % 2) * 290, by = y + 172 + Math.floor(i / 2) * 58;
+    drawButton(ctx, game, 'level-' + i, bx, by, 270, 46, lvl.name + (i < game.unlocked ? '' : ' 🔒'), i < game.unlocked);
+  });
+  drawButton(ctx, game, 'daily', x + 40, y + 356, 270, 46, 'Daily Atlas (today’s seed)', true);
+  drawButton(ctx, game, 'how', x + 330, y + 356, 270, 46, game.showHow ? 'Hide help' : 'How to play', true);
+  ctx.font = '14.5px Georgia, serif'; ctx.fillStyle = '#cdbf9e'; ctx.textAlign = 'center';
+  if (game.showHow) {
+    ctx.fillText('WASD / arrows move · click a corridor to walk there · Shift sprints (lantern drains).', 640, y + 436);
+    ctx.fillText('E drops a chalk mark · P pause · R restart · M mute. Light wells refill the lantern.', 640, y + 458);
+    ctx.fillText('Cracked tiles may collapse behind you; arrows are one-way. Shadows cost +10s.', 640, y + 480);
+  } else {
+    ctx.fillText('Keyboard + mouse · six themed mazes · timed & counted runs · 1–3 star ratings', 640, y + 446);
+  }
+}
+
+function drawWin(ctx, game, complete) {
+  const { x, y } = overlayPanel(ctx, 560, 420);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffe066';
+  ctx.font = 'bold 36px Georgia, serif';
+  ctx.fillText(complete ? 'ATLAS COMPLETE!' : 'PAGE CHARTED!', 640, y + 62);
+  ctx.font = '17px Georgia, serif'; ctx.fillStyle = '#e8dcc0';
+  ctx.fillText(game.config.name, 640, y + 92);
+  for (let i = 0; i < 3; i++) {
+    drawStarShape(ctx, 640 + (i - 1) * 74, y + 140, 26, i < game.lastRating ? '#ffe066' : 'rgba(255,224,102,0.25)');
+  }
+  ctx.font = 'bold 21px Georgia, serif'; ctx.fillStyle = '#ffffff';
+  ctx.fillText('Time ' + formatTime(game.elapsed) + '   ·   Steps ' + game.steps, 640, y + 198);
+  ctx.font = '17px Georgia, serif'; ctx.fillStyle = '#e8dcc0';
+  ctx.fillText('Stars ' + game.starsHeld + '/' + game.config.stars + '   ·   Mapped ' + game.mappedPercent + '%   ·   Caught ' + game.caughtCount + '×', 640, y + 228);
+  ctx.fillText(complete ? 'Every page of the Emberwick Atlas is yours.' : 'The next page is unlocked.', 640, y + 258);
+  if (!complete && !game.daily) drawButton(ctx, game, 'next', x + 40, y + 290, 230, 48, 'Next page →', true);
+  drawButton(ctx, game, 'replay', x + (complete || game.daily ? 40 : 290), y + 290, 230, 48, 'Replay', true);
+  drawButton(ctx, game, 'menu', x + 165, y + 352, 230, 44, 'Atlas menu', true);
+}
+
+function drawPause(ctx, game) {
+  const { x, y } = overlayPanel(ctx, 440, 300);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffe066'; ctx.font = 'bold 32px Georgia, serif';
+  ctx.fillText('PAUSED', 640, y + 64);
+  ctx.font = '16px Georgia, serif'; ctx.fillStyle = '#e8dcc0';
+  ctx.fillText(game.config.name + ' · ' + formatTime(game.elapsed) + ' · ' + game.steps + ' steps', 640, y + 96);
+  drawButton(ctx, game, 'resume', x + 40, y + 124, 170, 46, 'Resume', true);
+  drawButton(ctx, game, 'restart', x + 230, y + 124, 170, 46, 'Restart', true);
+  drawButton(ctx, game, 'menu', x + 135, y + 188, 170, 46, 'Atlas menu', true);
 }
 
 export function drawGame(ctx, game) {
-  drawParchment(ctx);
-  drawHudBar(ctx, game);
-  if (game.screen === 'title') {
-    drawTitleScreen(ctx, game);
-    drawSidePanel(ctx, game);
-    drawHintBar(ctx, game);
-    return;
+  game.uiButtons = [];
+  const theme = themeOf(game);
+  ctx.fillStyle = theme.bg;
+  ctx.fillRect(0, 0, 1280, 720);
+  if (!game.maze) { drawTitle(ctx, game); return; }
+  const cam = cameraFor(game);
+  ctx.save();
+  ctx.beginPath(); ctx.rect(VIEW.x, VIEW.y, VIEW.w, VIEW.h); ctx.clip();
+  ctx.fillStyle = theme.bg;
+  ctx.fillRect(VIEW.x, VIEW.y, VIEW.w, VIEW.h);
+  if (game.shake > 0 && !game.reduceMotion) {
+    const s = game.shake * 5;
+    ctx.translate(Math.sin(game.time * 61) * s, Math.cos(game.time * 53) * s);
   }
-  if (game.screen === 'levels') {
-    drawMazeViewport(ctx, game);
-    drawSidePanel(ctx, game);
-    drawHintBar(ctx, game);
-    drawLevelSelect(ctx, game);
-    return;
-  }
-  drawMazeViewport(ctx, game);
-  drawSidePanel(ctx, game);
-  drawHintBar(ctx, game);
-  drawMessageToast(ctx, game);
-  if (game.screen === 'paused') drawPauseOverlay(ctx);
-  if (game.screen === 'win' || game.screen === 'complete') drawWinScreen(ctx, game);
-}
-
-export function exploredCellCount(game) {
-  return game.explored.size;
-}
-
-export function cellKeyForRender(x, y) {
-  return cellKey(x, y);
+  drawFloorAndDecor(ctx, game, cam, theme);
+  drawFeatures(ctx, game, cam, theme);
+  drawWalls(ctx, game, cam, theme);
+  drawExitLabel(ctx, game, cam);
+  for (const p of game.patrols) drawEnemy(ctx, game, cam, p.mover, 'patrol');
+  for (const c of game.chasers) drawEnemy(ctx, game, cam, c.mover, 'chaser');
+  drawPlayer(ctx, game, cam);
+  drawParticles(ctx, game, cam);
+  drawLanternLight(ctx, game, cam);
+  ctx.restore();
+  ctx.strokeStyle = theme.trim; ctx.lineWidth = 2.4;
+  ctx.strokeRect(VIEW.x, VIEW.y, VIEW.w, VIEW.h);
+  drawHud(ctx, game, theme);
+  drawMinimap(ctx, game, theme);
+  drawToast(ctx, game);
+  if (game.screen === 'title') drawTitle(ctx, game);
+  else if (game.screen === 'pause') drawPause(ctx, game);
+  else if (game.screen === 'win') drawWin(ctx, game, false);
+  else if (game.screen === 'complete') drawWin(ctx, game, true);
 }
